@@ -1,0 +1,6 @@
+bin/
+obj/
+*.exe
+*.old
+*.zip
+.DS_Store

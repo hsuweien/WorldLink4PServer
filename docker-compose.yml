@@ -1,0 +1,25 @@
+services:
+  worldlink4p:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: worldlink4p-server
+    restart: unless-stopped
+    ports:
+      - "20100:20100"
+      - "20101:20101"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Taipei
+      - HTTP_PORT=20100
+      - RELAY_PORT=20101
+      # 選填：若外網連進來的網址固定（例如 maimai.example.com），可填在這裡；留空會自動偵測
+      - PUBLIC_HOST=
+      # 選填：網頁顯示的完整 LobbyUrl（例如 https://maimai.example.com）；留空會自動沿用瀏覽器目前網址（支援 NPM HTTPS 反向代理）
+      - PUBLIC_URL=
+      - BRIDGE_4P=true
+      # 每間房間人數上限（預設 4 人）
+      - MAX_PLAYERS=4
+      - DATA_DIR=/app/data
+      - VERBOSE=false

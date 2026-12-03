@@ -1,0 +1,23 @@
+# Build artifacts
+bin/
+obj/
+*.exe
+*.old
+*.old_*
+*.dll
+*.pdb
+*.zip
+
+# Runtime & user config / data (prevent leaking personal server URL or match logs)
+server.config.txt
+scores_history.json
+scores_history.json.tmp
+data/
+covers/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+.idea/

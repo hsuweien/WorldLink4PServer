@@ -1,0 +1,23 @@
+# WorldLink4PServer 設定檔
+# HTTP 大廳與網頁監控埠（WorldLink.toml 的 LobbyUrl 連這個埠）
+HttpPort=20100
+
+# WorldLink / NyanLink TCP 中繼埠
+RelayPort=20101
+
+# 選填：公網 IP 或 DDNS 網域（例如 maimai.example.com）
+# 留空時會自動沿用玩家請求 /info 時的 Host 網域/IP
+PublicHost=
+
+# 選填：網頁顯示的完整 LobbyUrl（例如 https://maimai.example.com）
+# 留空時會自動沿用瀏覽器網址與 X-Forwarded-Proto（支援 NPM HTTPS 反向代理）
+PublicUrl=
+
+# 開啟 4 人跨機台自動橋接（免開遊戲、免裝 4P Mod 即可 4 台單人電腦同局）
+Bridge4P=true
+
+# 每間房間人數上限（預設 4 人）
+MaxPlayersPerRoom=4
+
+# 詳細除錯日誌
+Verbose=false
