@@ -22,4 +22,6 @@ services:
       # 每間房間人數上限（預設 4 人）
       - MAX_PLAYERS=4
       - DATA_DIR=/app/data
+      # 選填：若把遊戲 Music.xml 目錄唯讀掛載進容器，可指定掃描路徑
+      - GAME_ASSETS_DIR=
       - VERBOSE=false

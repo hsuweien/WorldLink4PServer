@@ -11,7 +11,7 @@
 - **每房人數上限控制**：預設每房上限 `4` 人（`MAX_PLAYERS=4`），滿員自動標示並拒絕第 5 人加入，且支援同時開啟多個獨立房間。
 - **穩定外網連線保活**：主動雙向每 2.5 秒發送 Party `HeartBeatRequest`，防止 9 秒逾時斷線；內建 `Expect: 100-continue` 回應與 45 秒中繼逾時容錯。
 - **支援 `/online` 與即時網頁監控儀表板**：
-  - 顯示線上人數、活動／等待中房間、**歌曲名稱、曲師、分類、BPM 與曲繪封面**（內建曲庫 `music_db.json`）。
+  - 顯示線上人數、活動／等待中房間、**歌曲名稱、曲師、分類、BPM 與曲繪封面**（內建 2,700+ 首曲庫 `music_db.json`，並自動連線同步 [arcade-songs.zetaraku.dev](https://arcade-songs.zetaraku.dev/) 最新曲繪與資訊）。
   - 顯示每位玩家獨立的難度標籤與準備狀態（`✓已準備`）。
   - **打歌即時 4 人分數榜＋24 小時對戰成績紀錄**：免裝任何客戶端外掛，完賽自動保存完整 4 人名次、達成率、評價（`SSS+ ~ D`）、`FC/AP` 與 `Max SYNC`（保存於 `scores_history.json`，超過 24 小時自動清理）。
 - **原生支援反向代理（HTTPS）**：自動讀取 `X-Forwarded-Proto` 與 `Host`（如 Nginx Proxy Manager / Caddy / Cloudflare），亦可透過 `PUBLIC_URL` 指定顯示網址。
@@ -88,6 +88,7 @@ Debug=false
 | `BRIDGE_4P` | `Bridge4P` | `true` | 是否啟用 4 人自動橋接 |
 | `MAX_PLAYERS` | `MaxPlayersPerRoom` | `4` | 每間房間人數上限（2～4） |
 | `DATA_DIR` | *(程式同目錄)* | `/app/data` | `scores_history.json` 儲存目錄 |
+| `GAME_ASSETS_DIR` | `GameAssetsDir` | *(留空)* | 選填：指定本機遊戲 `StreamingAssets` 目錄自動掃描新曲 `Music.xml` |
 | `VERBOSE` | `Verbose` | `false` | 顯示詳細除錯日誌 |
 
 ---
@@ -104,6 +105,7 @@ Debug=false
 | `/recruit/finish` | `POST` | 房主結束招募 |
 | `/api/status` | `GET` | 伺服器狀態、活動房間與最近 24 小時戰績（JSON） |
 | `/api/history` | `GET` | 最近 24 小時完整對戰紀錄（JSON） |
+| `/api/music/refresh` | `GET / POST` | 立即線上重新同步 `arcade-songs.zetaraku.dev` 與本機曲庫 |
 | `/covers/<file>` | `GET` | 本機自訂封面圖（若於 `covers/` 目錄放置 `.png`/`.jpg` 會優先使用） |
 
 ---
@@ -111,5 +113,5 @@ Debug=false
 ## 致謝與聲明
 
 - 相容於 [MewoLab/worldlinkd](https://github.com/MewoLab/worldlinkd) 與 [MuNET-OSS/NyanLink](https://github.com/MuNET-OSS/NyanLink) 連線協議。
-- 曲目額外資訊（BPM、分類與曲繪雜湊索引）參考自 [otoge-db.net](https://otoge-db.net/maimai/)。
+- 曲目資訊（曲繪、BPM 與分類）使用並自動同步自 [arcade-songs.zetaraku.dev](https://arcade-songs.zetaraku.dev/)。
 - 本專案僅供學術研究與個人私人網路聯機測試使用，請勿用於任何商業用途。

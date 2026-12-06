@@ -19,5 +19,8 @@ Bridge4P=true
 # 每間房間人數上限（預設 4 人）
 MaxPlayersPerRoom=4
 
+# 選填：本機遊戲 StreamingAssets / option 資料夾路徑（留空僅用內建 music_db.json＋線上同步）
+GameAssetsDir=
+
 # 詳細除錯日誌
 Verbose=false

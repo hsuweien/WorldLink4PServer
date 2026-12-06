@@ -22,6 +22,7 @@ namespace WorldLink4PServer
         public static int RelayPort = 20101;
         public static string PublicHost = "";
         public static string PublicUrl = "";
+        public static string GameAssetsDir = "";
         public static bool Bridge4P = true;
         public static int MaxPlayersPerRoom = 4;
         public static bool Verbose = false;
@@ -57,6 +58,8 @@ namespace WorldLink4PServer
                     PublicHost = val;
                 else if (string.Equals(key, "PublicUrl", StringComparison.OrdinalIgnoreCase))
                     PublicUrl = val.TrimEnd('/');
+                else if (string.Equals(key, "GameAssetsDir", StringComparison.OrdinalIgnoreCase))
+                    GameAssetsDir = val;
                 else if (string.Equals(key, "Bridge4P", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out boolVal))
                     Bridge4P = boolVal;
                 else if (string.Equals(key, "MaxPlayersPerRoom", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out intVal))
@@ -85,6 +88,8 @@ namespace WorldLink4PServer
             if (!string.IsNullOrEmpty(v)) PublicHost = v.Trim();
             v = Environment.GetEnvironmentVariable("PUBLIC_URL");
             if (!string.IsNullOrEmpty(v)) PublicUrl = v.Trim().TrimEnd('/');
+            v = Environment.GetEnvironmentVariable("GAME_ASSETS_DIR");
+            if (!string.IsNullOrEmpty(v)) GameAssetsDir = v.Trim();
             v = Environment.GetEnvironmentVariable("BRIDGE_4P");
             if (!string.IsNullOrEmpty(v) && bool.TryParse(v, out boolVal)) Bridge4P = boolVal;
             v = Environment.GetEnvironmentVariable("MAX_PLAYERS");
@@ -116,15 +121,17 @@ namespace WorldLink4PServer
             LoadEnv();
             ParseArgs(args);
 
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
             MusicDatabase.Load();
+            MusicDatabase.StartAutoSync();
 
             Log("INFO", "==============================================");
-            Log("INFO", " WorldLink4PServer v1.4 (Cross-Platform 4P)");
+            Log("INFO", " WorldLink4PServer v1.5 (Cross-Platform 4P)");
             Log("INFO", " HTTP Lobby & Web UI : port " + HttpPort);
             Log("INFO", " TCP Relay           : port " + RelayPort);
             Log("INFO", " Public Host Override: " + (string.IsNullOrEmpty(PublicHost) ? "(auto from HTTP Host header)" : PublicHost));
             Log("INFO", " 4-Player Auto-Bridge: " + (Bridge4P ? "ENABLED" : "DISABLED") + " (Max " + MaxPlayersPerRoom + " players/room)");
-            Log("INFO", " Music Database      : " + MusicDatabase.Count + " songs loaded");
+            Log("INFO", " Music Database      : " + MusicDatabase.Count + " songs (arcade-songs.zetaraku.dev)");
             Log("INFO", " Score History (24h) : enabled");
             Log("INFO", "==============================================");
 
@@ -401,6 +408,7 @@ namespace WorldLink4PServer
         public string Title;
         public string Artist;
         public int JacketId;
+        public string ZetarakuImage;
         public string ImageFile;
         public string Bpm;
         public string Category;
@@ -408,10 +416,17 @@ namespace WorldLink4PServer
 
     internal static class MusicDatabase
     {
+        private const string ZetarakuDataUrl = "https://dp4p6x0xfi5o9.cloudfront.net/maimai/data.json";
+        private const string ZetarakuCoverBase = "https://dp4p6x0xfi5o9.cloudfront.net/maimai/img/cover/";
+        private const string LxnsSongListUrl = "https://maimai.lxns.net/api/v0/maimai/song/list";
+        private const int AutoSyncIntervalMs = 6 * 60 * 60 * 1000; // 6 hours
+
+        private static readonly object _lock = new object();
         private static readonly Dictionary<int, MusicMeta> _byId = new Dictionary<int, MusicMeta>();
         private static string _coversDir = "";
+        private static int _syncing = 0;
 
-        public static int Count { get { return _byId.Count; } }
+        public static int Count { get { lock (_lock) { return _byId.Count; } } }
         public static string CoversDir { get { return _coversDir; } }
 
         public static void Load()
@@ -428,27 +443,45 @@ namespace WorldLink4PServer
                     _coversDir = Path.Combine(Environment.CurrentDirectory, "covers");
                 }
             }
-            if (!File.Exists(dbPath)) return;
+            if (File.Exists(dbPath))
+            {
+                LoadFromJsonFile(dbPath);
+            }
+            if (!string.IsNullOrEmpty(Program.GameAssetsDir))
+            {
+                ScanGameAssetsDir(Program.GameAssetsDir);
+            }
+        }
 
+        private static void LoadFromJsonFile(string dbPath)
+        {
             try
             {
                 string text = File.ReadAllText(dbPath, Encoding.UTF8);
                 SimpleJson sj = new SimpleJson();
                 Dictionary<string, object> root = sj.Deserialize<Dictionary<string, object>>(text);
                 if (root == null) return;
-                foreach (KeyValuePair<string, object> kv in root)
+                lock (_lock)
                 {
-                    int id;
-                    if (!int.TryParse(kv.Key, out id)) continue;
-                    Dictionary<string, object> entry = kv.Value as Dictionary<string, object>;
-                    if (entry == null) continue;
-                    string title = entry.ContainsKey("t") && entry["t"] != null ? entry["t"].ToString() : ("曲目 #" + id);
-                    string artist = entry.ContainsKey("a") && entry["a"] != null ? entry["a"].ToString() : "";
-                    int jid = (entry.ContainsKey("j") && entry["j"] != null) ? Convert.ToInt32(entry["j"]) : (id % 10000);
-                    string img = entry.ContainsKey("i") && entry["i"] != null ? entry["i"].ToString() : "";
-                    string bpm = entry.ContainsKey("b") && entry["b"] != null ? entry["b"].ToString() : "";
-                    string cat = entry.ContainsKey("c") && entry["c"] != null ? entry["c"].ToString() : "";
-                    _byId[id] = new MusicMeta { Title = title, Artist = artist, JacketId = jid, ImageFile = img, Bpm = bpm, Category = cat };
+                    foreach (KeyValuePair<string, object> kv in root)
+                    {
+                        int id;
+                        if (!int.TryParse(kv.Key, out id)) continue;
+                        Dictionary<string, object> entry = kv.Value as Dictionary<string, object>;
+                        if (entry == null) continue;
+                        string title = entry.ContainsKey("t") && entry["t"] != null ? entry["t"].ToString() : ("曲目 #" + id);
+                        string artist = entry.ContainsKey("a") && entry["a"] != null ? entry["a"].ToString() : "";
+                        int jid = (entry.ContainsKey("j") && entry["j"] != null) ? Convert.ToInt32(entry["j"]) : (id % 10000);
+                        string zImg = entry.ContainsKey("z") && entry["z"] != null ? entry["z"].ToString() : "";
+                        string img = entry.ContainsKey("i") && entry["i"] != null ? entry["i"].ToString() : "";
+                        string bpm = entry.ContainsKey("b") && entry["b"] != null ? entry["b"].ToString() : "";
+                        string cat = entry.ContainsKey("c") && entry["c"] != null ? entry["c"].ToString() : "";
+                        _byId[id] = new MusicMeta
+                        {
+                            Title = title, Artist = artist, JacketId = jid,
+                            ZetarakuImage = zImg, ImageFile = img, Bpm = bpm, Category = cat
+                        };
+                    }
                 }
             }
             catch (Exception ex)
@@ -457,14 +490,220 @@ namespace WorldLink4PServer
             }
         }
 
+        public static int ScanGameAssetsDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+            int added = 0;
+            try
+            {
+                string[] xmls = Directory.GetFiles(dir, "Music.xml", SearchOption.AllDirectories);
+                Regex rxName = new Regex("<name>\\s*<id>(\\d+)</id>\\s*<str>([^<]*)</str>", RegexOptions.Singleline);
+                Regex rxArtist = new Regex("<artistName>\\s*<id>\\d+</id>\\s*<str>([^<]*)</str>", RegexOptions.Singleline);
+                Regex rxGenre = new Regex("<genreName>\\s*<id>\\d+</id>\\s*<str>([^<]*)</str>", RegexOptions.Singleline);
+                Regex rxCue = new Regex("<cueName>\\s*<id>(\\d+)</id>", RegexOptions.Singleline);
+                Regex rxBpm = new Regex("<bpm>([^<]+)</bpm>", RegexOptions.Singleline);
+
+                lock (_lock)
+                {
+                    foreach (string f in xmls)
+                    {
+                        try
+                        {
+                            string xml = File.ReadAllText(f, Encoding.UTF8);
+                            Match mName = rxName.Match(xml);
+                            if (!mName.Success) continue;
+                            int id;
+                            if (!int.TryParse(mName.Groups[1].Value, out id)) continue;
+                            string title = DecodeXmlEntities(mName.Groups[2].Value);
+                            Match mArt = rxArtist.Match(xml);
+                            string artist = mArt.Success ? DecodeXmlEntities(mArt.Groups[1].Value) : "";
+                            Match mGen = rxGenre.Match(xml);
+                            string cat = mGen.Success ? DecodeXmlEntities(mGen.Groups[1].Value) : "";
+                            Match mBpm = rxBpm.Match(xml);
+                            string bpm = mBpm.Success ? mBpm.Groups[1].Value.Trim() : "";
+                            int jid = id % 10000;
+                            Match mCue = rxCue.Match(xml);
+                            int cue;
+                            if (mCue.Success && int.TryParse(mCue.Groups[1].Value, out cue) && cue > 0 && (id >= 100000 || jid == 0))
+                                jid = cue % 10000;
+
+                            MusicMeta existing;
+                            if (!_byId.TryGetValue(id, out existing))
+                            {
+                                _byId[id] = new MusicMeta { Title = title, Artist = artist, JacketId = jid, ZetarakuImage = "", ImageFile = "", Bpm = bpm, Category = cat };
+                                added++;
+                            }
+                            else
+                            {
+                                existing.Title = title;
+                                if (!string.IsNullOrEmpty(artist)) existing.Artist = artist;
+                                if (string.IsNullOrEmpty(existing.Bpm)) existing.Bpm = bpm;
+                                if (string.IsNullOrEmpty(existing.Category)) existing.Category = cat;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                if (added > 0) Program.Log("MUSIC", "Scanned GameAssetsDir: added " + added + " new song(s) from Music.xml");
+            }
+            catch (Exception ex)
+            {
+                Program.Log("WARN", "ScanGameAssetsDir error: " + ex.Message);
+            }
+            return added;
+        }
+
+        private static string DecodeXmlEntities(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&apos;", "'");
+        }
+
+        public static void StartAutoSync()
+        {
+            Thread t = new Thread(() =>
+            {
+                Thread.Sleep(2000);
+                while (true)
+                {
+                    SyncOnlineNow();
+                    Thread.Sleep(AutoSyncIntervalMs);
+                }
+            }) { IsBackground = true, Name = "MusicAutoSync" };
+            t.Start();
+        }
+
+        public static string SyncOnlineNow()
+        {
+            if (Interlocked.CompareExchange(ref _syncing, 1, 0) != 0) return "already syncing";
+            try
+            {
+                if (!string.IsNullOrEmpty(Program.GameAssetsDir)) ScanGameAssetsDir(Program.GameAssetsDir);
+
+                int lxnsAdded = 0;
+                int zetarakuMatched = 0;
+                SimpleJson sj = new SimpleJson();
+
+                // 1) Pull latest numeric song IDs from LXNS (optional, non-fatal)
+                string lxnsText = HttpDownloadUtf8(LxnsSongListUrl, 12000);
+                if (!string.IsNullOrEmpty(lxnsText))
+                {
+                    Dictionary<string, object> lRoot = sj.Deserialize<Dictionary<string, object>>(lxnsText);
+                    IList lSongs = lRoot != null && lRoot.ContainsKey("songs") ? lRoot["songs"] as IList : null;
+                    if (lSongs != null)
+                    {
+                        lock (_lock)
+                        {
+                            foreach (object obj in lSongs)
+                            {
+                                Dictionary<string, object> d = obj as Dictionary<string, object>;
+                                if (d == null) continue;
+                                int id = WireMechaInfo.GetInt(d, "id");
+                                if (id <= 0) continue;
+                                string title = d.ContainsKey("title") && d["title"] != null ? d["title"].ToString() : "";
+                                if (string.IsNullOrEmpty(title)) continue;
+                                string artist = d.ContainsKey("artist") && d["artist"] != null ? d["artist"].ToString() : "";
+                                string genre = d.ContainsKey("genre") && d["genre"] != null ? d["genre"].ToString() : "";
+                                string bpm = d.ContainsKey("bpm") && d["bpm"] != null ? d["bpm"].ToString() : "";
+                                if (!_byId.ContainsKey(id))
+                                {
+                                    _byId[id] = new MusicMeta { Title = title, Artist = artist, JacketId = id % 10000, ZetarakuImage = "", ImageFile = "", Bpm = bpm, Category = genre };
+                                    lxnsAdded++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2) Pull latest metadata & covers from arcade-songs.zetaraku.dev
+                string zText = HttpDownloadUtf8(ZetarakuDataUrl, 15000);
+                if (!string.IsNullOrEmpty(zText))
+                {
+                    Dictionary<string, object> zRoot = sj.Deserialize<Dictionary<string, object>>(zText);
+                    IList zSongs = zRoot != null && zRoot.ContainsKey("songs") ? zRoot["songs"] as IList : null;
+                    if (zSongs != null)
+                    {
+                        Dictionary<string, Dictionary<string, object>> byTA = new Dictionary<string, Dictionary<string, object>>();
+                        Dictionary<string, Dictionary<string, object>> byT = new Dictionary<string, Dictionary<string, object>>();
+                        foreach (object obj in zSongs)
+                        {
+                            Dictionary<string, object> s = obj as Dictionary<string, object>;
+                            if (s == null) continue;
+                            string t = s.ContainsKey("title") && s["title"] != null ? s["title"].ToString() : "";
+                            string a = s.ContainsKey("artist") && s["artist"] != null ? s["artist"].ToString() : "";
+                            if (string.IsNullOrEmpty(t)) continue;
+                            byTA[t + "|" + a] = s;
+                            if (!byT.ContainsKey(t)) byT[t] = s;
+                        }
+                        lock (_lock)
+                        {
+                            foreach (MusicMeta m in _byId.Values)
+                            {
+                                Dictionary<string, object> hit;
+                                if (!byTA.TryGetValue((m.Title ?? "") + "|" + (m.Artist ?? ""), out hit))
+                                    byT.TryGetValue(m.Title ?? "", out hit);
+                                if (hit == null) continue;
+                                zetarakuMatched++;
+                                if (hit.ContainsKey("imageName") && hit["imageName"] != null)
+                                    m.ZetarakuImage = hit["imageName"].ToString();
+                                if (hit.ContainsKey("bpm") && hit["bpm"] != null)
+                                    m.Bpm = hit["bpm"].ToString();
+                                if (hit.ContainsKey("category") && hit["category"] != null)
+                                    m.Category = hit["category"].ToString();
+                            }
+                        }
+                    }
+                }
+
+                string msg = string.Format("Online music sync done: total={0}, zetarakuMatched={1}, lxnsAdded={2}", Count, zetarakuMatched, lxnsAdded);
+                if (zetarakuMatched > 0 || lxnsAdded > 0) Program.Log("MUSIC", msg);
+                return msg;
+            }
+            catch (Exception ex)
+            {
+                if (Program.Verbose) Program.Log("MUSIC", "Online sync skipped: " + ex.Message);
+                return "sync skipped: " + ex.Message;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _syncing, 0);
+            }
+        }
+
+        private static string HttpDownloadUtf8(string url, int timeoutMs)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = "WorldLink4PServer/1.5";
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream st = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(st, Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public static MusicMeta Lookup(int musicId)
         {
-            MusicMeta m;
-            if (_byId.TryGetValue(musicId, out m)) return m;
-            int mod = musicId % 10000;
-            if (_byId.TryGetValue(mod, out m)) return m;
-            if (_byId.TryGetValue(mod + 10000, out m)) return m;
-            return new MusicMeta { Title = "曲目 #" + musicId, Artist = "", JacketId = mod, ImageFile = "", Bpm = "", Category = "" };
+            lock (_lock)
+            {
+                MusicMeta m;
+                if (_byId.TryGetValue(musicId, out m)) return m;
+                int mod = musicId % 10000;
+                if (_byId.TryGetValue(mod, out m)) return m;
+                if (_byId.TryGetValue(mod + 10000, out m)) return m;
+                return new MusicMeta { Title = "曲目 #" + musicId, Artist = "", JacketId = mod, ZetarakuImage = "", ImageFile = "", Bpm = "", Category = "" };
+            }
         }
 
         public static string GetChartType(int musicId)
@@ -495,6 +734,10 @@ namespace WorldLink4PServer
                         break;
                     }
                 }
+            }
+            if (meta != null && !string.IsNullOrEmpty(meta.ZetarakuImage))
+            {
+                urls.Add(ZetarakuCoverBase + meta.ZetarakuImage);
             }
             if (meta != null && !string.IsNullOrEmpty(meta.ImageFile))
             {
@@ -3481,6 +3724,14 @@ namespace WorldLink4PServer
                     retentionHours = 24,
                     matches = _lobby.Scores.GetRecent(100)
                 });
+                WriteResponse(ns, 200, "application/json; charset=UTF-8", resp);
+                return;
+            }
+
+            if ((method == "POST" || method == "GET") && path == "/api/music/refresh")
+            {
+                string result = MusicDatabase.SyncOnlineNow();
+                string resp = Json.Serialize(new { ok = true, count = MusicDatabase.Count, message = result });
                 WriteResponse(ns, 200, "application/json; charset=UTF-8", resp);
                 return;
             }
