@@ -11,7 +11,7 @@
 - **每房人數上限控制**：預設每房上限 `4` 人（`MAX_PLAYERS=4`），滿員自動標示並拒絕第 5 人加入，且支援同時開啟多個獨立房間。
 - **穩定外網連線保活**：主動雙向每 2.5 秒發送 Party `HeartBeatRequest`，防止 9 秒逾時斷線；內建 `Expect: 100-continue` 回應與 45 秒中繼逾時容錯。
 - **支援 `/online` 與即時網頁監控儀表板**：
-  - 顯示線上人數、活動／等待中房間、**歌曲名稱、曲師、分類、BPM 與曲繪封面**（內建 2,700+ 首曲庫 `music_db.json`，並自動連線同步 [arcade-songs.zetaraku.dev](https://arcade-songs.zetaraku.dev/) 最新曲繪與資訊）。
+  - 顯示線上人數、活動／等待中房間、**歌曲名稱、曲師、分類、BPM 與曲繪封面**（內建 2,700+ 首曲庫 `music_db.json`，自動同步 [arcade-songs.zetaraku.dev](https://arcade-songs.zetaraku.dev/)，並支援**以曲繪封面自動比對識別新歌歌名**，遇到曲庫尚未收錄的數字 ID 新曲也能自動認出真實歌名與資訊）。
   - 顯示每位玩家獨立的難度標籤與準備狀態（`✓已準備`）。
   - **打歌即時 4 人分數榜＋24 小時對戰成績紀錄**：免裝任何客戶端外掛，完賽自動保存完整 4 人名次、達成率、評價（`SSS+ ~ D`）、`FC/AP` 與 `Max SYNC`（保存於 `scores_history.json`，超過 24 小時自動清理）。
 - **原生支援反向代理（HTTPS）**：自動讀取 `X-Forwarded-Proto` 與 `Host`（如 Nginx Proxy Manager / Caddy / Cloudflare），亦可透過 `PUBLIC_URL` 指定顯示網址。

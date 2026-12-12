@@ -12,6 +12,8 @@ obj/
 server.config.txt
 scores_history.json
 scores_history.json.tmp
+music_db_auto.json
+music_db_auto.json.tmp
 data/
 covers/
 

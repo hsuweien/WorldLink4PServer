@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -126,12 +127,13 @@ namespace WorldLink4PServer
             MusicDatabase.StartAutoSync();
 
             Log("INFO", "==============================================");
-            Log("INFO", " WorldLink4PServer v1.5 (Cross-Platform 4P)");
+            Log("INFO", " WorldLink4PServer v1.6 (Cross-Platform 4P)");
             Log("INFO", " HTTP Lobby & Web UI : port " + HttpPort);
             Log("INFO", " TCP Relay           : port " + RelayPort);
             Log("INFO", " Public Host Override: " + (string.IsNullOrEmpty(PublicHost) ? "(auto from HTTP Host header)" : PublicHost));
             Log("INFO", " 4-Player Auto-Bridge: " + (Bridge4P ? "ENABLED" : "DISABLED") + " (Max " + MaxPlayersPerRoom + " players/room)");
             Log("INFO", " Music Database      : " + MusicDatabase.Count + " songs (arcade-songs.zetaraku.dev)");
+            Log("INFO", " Auto-Match New Songs: enabled (cover image comparison)");
             Log("INFO", " Score History (24h) : enabled");
             Log("INFO", "==============================================");
 
@@ -401,6 +403,170 @@ namespace WorldLink4PServer
     }
 
     // =========================================================================
+    // Pure-C# PNG Decoder + 8x8 RGB Fingerprint (for cover-based new song match)
+    // =========================================================================
+    internal static class PngFingerprint
+    {
+        public static byte[] ComputeRgb8x8(byte[] png)
+        {
+            if (png == null || png.Length < 33) return null;
+            if (png[0] != 0x89 || png[1] != 0x50 || png[2] != 0x4E || png[3] != 0x47 ||
+                png[4] != 0x0D || png[5] != 0x0A || png[6] != 0x1A || png[7] != 0x0A)
+                return null;
+
+            int width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+            byte[] palette = null;
+            byte[] raw;
+
+            using (MemoryStream idat = new MemoryStream())
+            {
+                int pos = 8;
+                while (pos + 12 <= png.Length)
+                {
+                    int len = (png[pos] << 24) | (png[pos + 1] << 16) | (png[pos + 2] << 8) | png[pos + 3];
+                    if (len < 0 || pos + 12 + len > png.Length) break;
+                    string type = "" + (char)png[pos + 4] + (char)png[pos + 5] + (char)png[pos + 6] + (char)png[pos + 7];
+                    int dataOff = pos + 8;
+
+                    if (type == "IHDR" && len >= 13)
+                    {
+                        width = (png[dataOff] << 24) | (png[dataOff + 1] << 16) | (png[dataOff + 2] << 8) | png[dataOff + 3];
+                        height = (png[dataOff + 4] << 24) | (png[dataOff + 5] << 16) | (png[dataOff + 6] << 8) | png[dataOff + 7];
+                        bitDepth = png[dataOff + 8];
+                        colorType = png[dataOff + 9];
+                        interlace = png[dataOff + 12];
+                    }
+                    else if (type == "PLTE")
+                    {
+                        palette = new byte[len];
+                        Array.Copy(png, dataOff, palette, 0, len);
+                    }
+                    else if (type == "IDAT")
+                    {
+                        idat.Write(png, dataOff, len);
+                    }
+                    else if (type == "IEND")
+                    {
+                        break;
+                    }
+                    pos += 12 + len;
+                }
+
+                if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null;
+                if (bitDepth != 8 || interlace != 0) return null;
+
+                int bpp;
+                switch (colorType)
+                {
+                    case 0: bpp = 1; break;
+                    case 2: bpp = 3; break;
+                    case 3: bpp = 1; break;
+                    case 4: bpp = 2; break;
+                    case 6: bpp = 4; break;
+                    default: return null;
+                }
+
+                byte[] zData = idat.ToArray();
+                if (zData.Length < 6) return null;
+                int zOff = ((zData[1] & 0x20) != 0) ? 6 : 2;
+                if (zOff >= zData.Length) return null;
+
+                int stride = width * bpp;
+                using (MemoryStream comp = new MemoryStream(zData, zOff, zData.Length - zOff))
+                using (DeflateStream ds = new DeflateStream(comp, CompressionMode.Decompress))
+                using (MemoryStream dec = new MemoryStream((stride + 1) * height))
+                {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = ds.Read(buf, 0, buf.Length)) > 0) dec.Write(buf, 0, n);
+                    raw = dec.ToArray();
+                }
+
+                if (raw.Length < (stride + 1) * height) return null;
+
+                byte[] prev = new byte[stride];
+                byte[] cur = new byte[stride];
+                long[] sumR = new long[64];
+                long[] sumG = new long[64];
+                long[] sumB = new long[64];
+                long[] cnt = new long[64];
+
+                for (int y = 0; y < height; y++)
+                {
+                    int rowOff = y * (stride + 1);
+                    byte filter = raw[rowOff];
+                    for (int x = 0; x < stride; x++)
+                    {
+                        byte v = raw[rowOff + 1 + x];
+                        byte a = (x >= bpp) ? cur[x - bpp] : (byte)0;
+                        byte b = prev[x];
+                        byte c = (x >= bpp) ? prev[x - bpp] : (byte)0;
+                        switch (filter)
+                        {
+                            case 0: cur[x] = v; break;
+                            case 1: cur[x] = (byte)(v + a); break;
+                            case 2: cur[x] = (byte)(v + b); break;
+                            case 3: cur[x] = (byte)(v + ((a + b) >> 1)); break;
+                            case 4: cur[x] = (byte)(v + Paeth(a, b, c)); break;
+                            default: cur[x] = v; break;
+                        }
+                    }
+
+                    int gy = (y * 8) / height;
+                    if (gy > 7) gy = 7;
+                    for (int px = 0; px < width; px++)
+                    {
+                        int r = 0, g = 0, b = 0;
+                        int o = px * bpp;
+                        if (colorType == 2 || colorType == 6) { r = cur[o]; g = cur[o + 1]; b = cur[o + 2]; }
+                        else if (colorType == 0 || colorType == 4) { r = g = b = cur[o]; }
+                        else if (colorType == 3 && palette != null)
+                        {
+                            int pi = cur[o] * 3;
+                            if (pi + 2 < palette.Length) { r = palette[pi]; g = palette[pi + 1]; b = palette[pi + 2]; }
+                        }
+                        int gx = (px * 8) / width;
+                        if (gx > 7) gx = 7;
+                        int gi = gy * 8 + gx;
+                        sumR[gi] += r; sumG[gi] += g; sumB[gi] += b; cnt[gi]++;
+                    }
+
+                    byte[] tmp = prev; prev = cur; cur = tmp;
+                }
+
+                byte[] fp = new byte[192];
+                for (int i = 0; i < 64; i++)
+                {
+                    long c = cnt[i] > 0 ? cnt[i] : 1;
+                    fp[i * 3] = (byte)(sumR[i] / c);
+                    fp[i * 3 + 1] = (byte)(sumG[i] / c);
+                    fp[i * 3 + 2] = (byte)(sumB[i] / c);
+                }
+                return fp;
+            }
+        }
+
+        private static byte Paeth(byte a, byte b, byte c)
+        {
+            int p = a + b - c;
+            int pa = Math.Abs(p - a);
+            int pb = Math.Abs(p - b);
+            int pc = Math.Abs(p - c);
+            if (pa <= pb && pa <= pc) return a;
+            if (pb <= pc) return b;
+            return c;
+        }
+
+        public static double CalcMae(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != 192 || b.Length != 192) return 999.0;
+            int sum = 0;
+            for (int i = 0; i < 192; i++) sum += Math.Abs(a[i] - b[i]);
+            return sum / 192.0;
+        }
+    }
+
+    // =========================================================================
     // Music Metadata & Cover Lookup (loaded from music_db.json)
     // =========================================================================
     internal class MusicMeta
@@ -414,16 +580,35 @@ namespace WorldLink4PServer
         public string Category;
     }
 
+    internal class ZetarakuCandidate
+    {
+        public string Title;
+        public string Artist;
+        public string Bpm;
+        public string Category;
+        public string ImageName;
+        public string ReleaseDate;
+    }
+
     internal static class MusicDatabase
     {
         private const string ZetarakuDataUrl = "https://dp4p6x0xfi5o9.cloudfront.net/maimai/data.json";
         private const string ZetarakuCoverBase = "https://dp4p6x0xfi5o9.cloudfront.net/maimai/img/cover/";
         private const string LxnsSongListUrl = "https://maimai.lxns.net/api/v0/maimai/song/list";
         private const int AutoSyncIntervalMs = 6 * 60 * 60 * 1000; // 6 hours
+        private const long AutoMatchCooldownIntervalMs = 5 * 60 * 1000; // 5 minutes
+        private const long ZetarakuFreshWindowMs = 3 * 60 * 1000; // 3 minutes
 
         private static readonly object _lock = new object();
         private static readonly Dictionary<int, MusicMeta> _byId = new Dictionary<int, MusicMeta>();
+        private static readonly Dictionary<int, MusicMeta> _autoMatched = new Dictionary<int, MusicMeta>();
+        private static readonly Dictionary<string, byte[]> _candFpCache = new Dictionary<string, byte[]>();
+        private static readonly Dictionary<int, long> _autoMatchCooldownMs = new Dictionary<int, long>();
+        private static readonly HashSet<int> _autoMatchInFlight = new HashSet<int>();
+        private static List<ZetarakuCandidate> _unmatchedZetaraku = new List<ZetarakuCandidate>();
+        private static long _lastZetarakuSyncMs = 0;
         private static string _coversDir = "";
+        private static string _autoDbPath = "";
         private static int _syncing = 0;
 
         public static int Count { get { lock (_lock) { return _byId.Count; } } }
@@ -433,6 +618,11 @@ namespace WorldLink4PServer
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             _coversDir = Path.Combine(baseDir, "covers");
+            string dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
+            if (string.IsNullOrEmpty(dataDir)) dataDir = baseDir;
+            try { if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir); } catch { dataDir = baseDir; }
+            _autoDbPath = Path.Combine(dataDir, "music_db_auto.json");
+
             string dbPath = Path.Combine(baseDir, "music_db.json");
             if (!File.Exists(dbPath))
             {
@@ -445,7 +635,13 @@ namespace WorldLink4PServer
             }
             if (File.Exists(dbPath))
             {
-                LoadFromJsonFile(dbPath);
+                LoadFromJsonFile(dbPath, false);
+            }
+            if (File.Exists(_autoDbPath))
+            {
+                int loadedAuto = LoadFromJsonFile(_autoDbPath, true);
+                if (loadedAuto > 0)
+                    Program.Log("MUSIC", "Loaded " + loadedAuto + " auto-matched song(s) from music_db_auto.json");
             }
             if (!string.IsNullOrEmpty(Program.GameAssetsDir))
             {
@@ -453,14 +649,15 @@ namespace WorldLink4PServer
             }
         }
 
-        private static void LoadFromJsonFile(string dbPath)
+        private static int LoadFromJsonFile(string dbPath, bool trackAsAutoMatched)
         {
+            int count = 0;
             try
             {
                 string text = File.ReadAllText(dbPath, Encoding.UTF8);
                 SimpleJson sj = new SimpleJson();
                 Dictionary<string, object> root = sj.Deserialize<Dictionary<string, object>>(text);
-                if (root == null) return;
+                if (root == null) return 0;
                 lock (_lock)
                 {
                     foreach (KeyValuePair<string, object> kv in root)
@@ -476,18 +673,52 @@ namespace WorldLink4PServer
                         string img = entry.ContainsKey("i") && entry["i"] != null ? entry["i"].ToString() : "";
                         string bpm = entry.ContainsKey("b") && entry["b"] != null ? entry["b"].ToString() : "";
                         string cat = entry.ContainsKey("c") && entry["c"] != null ? entry["c"].ToString() : "";
-                        _byId[id] = new MusicMeta
+                        MusicMeta meta = new MusicMeta
                         {
                             Title = title, Artist = artist, JacketId = jid,
                             ZetarakuImage = zImg, ImageFile = img, Bpm = bpm, Category = cat
                         };
+                        _byId[id] = meta;
+                        if (trackAsAutoMatched) _autoMatched[id] = meta;
+                        count++;
                     }
                 }
             }
             catch (Exception ex)
             {
-                Program.Log("WARN", "Failed to load music_db.json: " + ex.Message);
+                Program.Log("WARN", "Failed to load " + Path.GetFileName(dbPath) + ": " + ex.Message);
             }
+            return count;
+        }
+
+        private static void SaveAutoMatchedLocked()
+        {
+            if (string.IsNullOrEmpty(_autoDbPath)) return;
+            try
+            {
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                foreach (KeyValuePair<int, MusicMeta> kv in _autoMatched)
+                {
+                    MusicMeta m = kv.Value;
+                    Dictionary<string, object> d = new Dictionary<string, object>
+                    {
+                        { "t", m.Title ?? "" },
+                        { "a", m.Artist ?? "" },
+                        { "j", m.JacketId }
+                    };
+                    if (!string.IsNullOrEmpty(m.ZetarakuImage)) d["z"] = m.ZetarakuImage;
+                    if (!string.IsNullOrEmpty(m.ImageFile)) d["i"] = m.ImageFile;
+                    if (!string.IsNullOrEmpty(m.Bpm)) d["b"] = m.Bpm;
+                    if (!string.IsNullOrEmpty(m.Category)) d["c"] = m.Category;
+                    root[kv.Key.ToString()] = d;
+                }
+                string json = new SimpleJson().Serialize(root);
+                string tmp = _autoDbPath + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(_autoDbPath)) File.Delete(_autoDbPath);
+                File.Move(tmp, _autoDbPath);
+            }
+            catch { }
         }
 
         public static int ScanGameAssetsDir(string dir)
@@ -637,8 +868,10 @@ namespace WorldLink4PServer
                         }
                         lock (_lock)
                         {
+                            HashSet<string> knownTitles = new HashSet<string>();
                             foreach (MusicMeta m in _byId.Values)
                             {
+                                if (!string.IsNullOrEmpty(m.Title)) knownTitles.Add(m.Title);
                                 Dictionary<string, object> hit;
                                 if (!byTA.TryGetValue((m.Title ?? "") + "|" + (m.Artist ?? ""), out hit))
                                     byT.TryGetValue(m.Title ?? "", out hit);
@@ -651,11 +884,37 @@ namespace WorldLink4PServer
                                 if (hit.ContainsKey("category") && hit["category"] != null)
                                     m.Category = hit["category"].ToString();
                             }
+
+                            List<ZetarakuCandidate> unmatched = new List<ZetarakuCandidate>();
+                            HashSet<string> seenImgs = new HashSet<string>();
+                            foreach (object obj in zSongs)
+                            {
+                                Dictionary<string, object> s = obj as Dictionary<string, object>;
+                                if (s == null) continue;
+                                string t = s.ContainsKey("title") && s["title"] != null ? s["title"].ToString() : "";
+                                string img = s.ContainsKey("imageName") && s["imageName"] != null ? s["imageName"].ToString() : "";
+                                if (string.IsNullOrEmpty(t) || string.IsNullOrEmpty(img)) continue;
+                                if (knownTitles.Contains(t)) continue;
+                                if (!seenImgs.Add(img)) continue;
+                                string a = s.ContainsKey("artist") && s["artist"] != null ? s["artist"].ToString() : "";
+                                string b = s.ContainsKey("bpm") && s["bpm"] != null ? s["bpm"].ToString() : "";
+                                string c = s.ContainsKey("category") && s["category"] != null ? s["category"].ToString() : "";
+                                string rel = s.ContainsKey("releaseDate") && s["releaseDate"] != null ? s["releaseDate"].ToString() : "";
+                                unmatched.Add(new ZetarakuCandidate
+                                {
+                                    Title = t, Artist = a, Bpm = b, Category = c, ImageName = img, ReleaseDate = rel
+                                });
+                            }
+                            unmatched.Sort((x, y) => string.Compare(y.ReleaseDate ?? "", x.ReleaseDate ?? "", StringComparison.Ordinal));
+                            _unmatchedZetaraku = unmatched;
+                            _lastZetarakuSyncMs = LobbyState.NowMs();
+                            _autoMatchCooldownMs.Clear();
                         }
                     }
                 }
 
-                string msg = string.Format("Online music sync done: total={0}, zetarakuMatched={1}, lxnsAdded={2}", Count, zetarakuMatched, lxnsAdded);
+                string msg = string.Format("Online music sync done: total={0}, zetarakuMatched={1}, lxnsAdded={2}, unmatchedCands={3}",
+                    Count, zetarakuMatched, lxnsAdded, _unmatchedZetaraku.Count);
                 if (zetarakuMatched > 0 || lxnsAdded > 0) Program.Log("MUSIC", msg);
                 return msg;
             }
@@ -672,19 +931,28 @@ namespace WorldLink4PServer
 
         private static string HttpDownloadUtf8(string url, int timeoutMs)
         {
+            byte[] b = HttpDownloadBytes(url, timeoutMs);
+            return b != null ? Encoding.UTF8.GetString(b) : null;
+        }
+
+        private static byte[] HttpDownloadBytes(string url, int timeoutMs)
+        {
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
-                req.UserAgent = "WorldLink4PServer/1.5";
+                req.UserAgent = "WorldLink4PServer/1.6";
                 req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (Stream st = resp.GetResponseStream())
-                using (StreamReader sr = new StreamReader(st, Encoding.UTF8))
+                using (MemoryStream ms = new MemoryStream())
                 {
-                    return sr.ReadToEnd();
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = st.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                    return ms.ToArray();
                 }
             }
             catch
@@ -702,7 +970,146 @@ namespace WorldLink4PServer
                 int mod = musicId % 10000;
                 if (_byId.TryGetValue(mod, out m)) return m;
                 if (_byId.TryGetValue(mod + 10000, out m)) return m;
+                if (musicId > 0) TriggerJacketAutoMatchLocked(musicId);
                 return new MusicMeta { Title = "曲目 #" + musicId, Artist = "", JacketId = mod, ZetarakuImage = "", ImageFile = "", Bpm = "", Category = "" };
+            }
+        }
+
+        private static void TriggerJacketAutoMatchLocked(int musicId)
+        {
+            if (_autoMatchInFlight.Contains(musicId)) return;
+            long now = LobbyState.NowMs();
+            long lastAttempt;
+            if (_autoMatchCooldownMs.TryGetValue(musicId, out lastAttempt) && (now - lastAttempt) < AutoMatchCooldownIntervalMs)
+                return;
+
+            _autoMatchInFlight.Add(musicId);
+            _autoMatchCooldownMs[musicId] = now;
+            ThreadPool.QueueUserWorkItem(_ => ResolveUnknownByJacket(musicId));
+        }
+
+        private static void ResolveUnknownByJacket(int musicId)
+        {
+            try
+            {
+                bool needSync;
+                lock (_lock)
+                {
+                    if (_byId.ContainsKey(musicId)) return;
+                    needSync = _unmatchedZetaraku.Count == 0 || (LobbyState.NowMs() - _lastZetarakuSyncMs) > ZetarakuFreshWindowMs;
+                }
+
+                if (needSync)
+                {
+                    SyncOnlineNow();
+                    lock (_lock)
+                    {
+                        if (_byId.ContainsKey(musicId)) return;
+                    }
+                }
+
+                int jacketId = musicId % 10000;
+                List<string> targetUrls = new List<string>
+                {
+                    "https://assets2.lxns.net/maimai/jacket/" + jacketId + ".png",
+                    "https://www.diving-fish.com/covers/" + musicId.ToString("D5") + ".png"
+                };
+                if (jacketId != musicId)
+                    targetUrls.Add("https://www.diving-fish.com/covers/" + jacketId.ToString("D5") + ".png");
+
+                byte[] targetFp = null;
+                for (int i = 0; i < targetUrls.Count; i++)
+                {
+                    byte[] imgBytes = HttpDownloadBytes(targetUrls[i], 10000);
+                    if (imgBytes == null) continue;
+                    targetFp = PngFingerprint.ComputeRgb8x8(imgBytes);
+                    if (targetFp != null) break;
+                }
+                if (targetFp == null)
+                {
+                    if (Program.Verbose) Program.Log("MUSIC", "Auto-match #" + musicId + ": target cover not available/decodable yet.");
+                    return;
+                }
+
+                List<ZetarakuCandidate> cands;
+                lock (_lock)
+                {
+                    int limit = Math.Min(60, _unmatchedZetaraku.Count);
+                    cands = new List<ZetarakuCandidate>(limit);
+                    for (int i = 0; i < limit; i++) cands.Add(_unmatchedZetaraku[i]);
+                }
+
+                ZetarakuCandidate bestCand = null;
+                double bestMae = 999.0;
+                double secondBestMae = 999.0;
+
+                for (int i = 0; i < cands.Count; i++)
+                {
+                    ZetarakuCandidate cand = cands[i];
+                    byte[] candFp;
+                    bool hasCached;
+                    lock (_lock)
+                    {
+                        hasCached = _candFpCache.TryGetValue(cand.ImageName, out candFp);
+                    }
+                    if (!hasCached)
+                    {
+                        byte[] cb = HttpDownloadBytes(ZetarakuCoverBase + cand.ImageName, 10000);
+                        candFp = cb != null ? PngFingerprint.ComputeRgb8x8(cb) : new byte[0];
+                        if (candFp == null) candFp = new byte[0];
+                        lock (_lock) { _candFpCache[cand.ImageName] = candFp; }
+                    }
+                    if (candFp == null || candFp.Length != 192) continue;
+
+                    double mae = PngFingerprint.CalcMae(targetFp, candFp);
+                    if (mae < bestMae)
+                    {
+                        secondBestMae = bestMae;
+                        bestMae = mae;
+                        bestCand = cand;
+                    }
+                    else if (mae < secondBestMae)
+                    {
+                        secondBestMae = mae;
+                    }
+                    if (bestMae < 4.0) break;
+                }
+
+                if (bestCand != null && bestMae < 15.0 && (bestMae < 6.0 || (secondBestMae - bestMae) >= 12.0))
+                {
+                    MusicMeta meta = new MusicMeta
+                    {
+                        Title = bestCand.Title,
+                        Artist = bestCand.Artist,
+                        JacketId = jacketId,
+                        ZetarakuImage = bestCand.ImageName,
+                        ImageFile = "",
+                        Bpm = bestCand.Bpm,
+                        Category = bestCand.Category
+                    };
+                    lock (_lock)
+                    {
+                        _byId[musicId] = meta;
+                        _autoMatched[musicId] = meta;
+                        _unmatchedZetaraku.RemoveAll(x => x.ImageName == bestCand.ImageName);
+                        SaveAutoMatchedLocked();
+                    }
+                    Program.Log("MUSIC", string.Format("[AUTO-MATCH] #{0} => {1} ({2}) [MAE={3:F2}]",
+                        musicId, meta.Title, meta.Artist, bestMae));
+                }
+                else if (Program.Verbose)
+                {
+                    Program.Log("MUSIC", string.Format("Auto-match #{0}: no confident match (best={1}, MAE={2:F2}, 2nd={3:F2})",
+                        musicId, bestCand != null ? bestCand.Title : "none", bestMae, secondBestMae));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Program.Verbose) Program.Log("MUSIC", "Auto-match #" + musicId + " error: " + ex.Message);
+            }
+            finally
+            {
+                lock (_lock) { _autoMatchInFlight.Remove(musicId); }
             }
         }
 
